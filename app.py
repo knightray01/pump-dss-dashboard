@@ -1609,7 +1609,7 @@ elif selected_page == "Cost & Capacity Scenario":
                 )
 
                 route_df, leg_distances = nearest_neighbor_route(
-                    geo_coords_valid[["id", "latitude", "longitude", "ward"]]
+                    geo_coords_valid[["id", "latitude", "longitude", "lga"]]
                 )
                 total_distance_km = sum(leg_distances)
                 travel_time_hours = total_distance_km / travel_speed_kmh
@@ -1629,7 +1629,7 @@ elif selected_page == "Cost & Capacity Scenario":
                 route_df["stop_order"] = route_df.index + 1
                 fig_route = px.line_mapbox(
                     route_df, lat="latitude", lon="longitude",
-                    hover_name="ward", zoom=8, height=430,
+                    hover_name="lga", zoom=8, height=430,
                 )
                 fig_route.update_traces(line=dict(color="#8A969F", width=2))
                 fig_route.add_scattermapbox(
@@ -1637,7 +1637,7 @@ elif selected_page == "Cost & Capacity Scenario":
                     mode="markers+text", text=route_df["stop_order"].astype(str),
                     textposition="top right",
                     marker=dict(size=11, color="#247BA0"),
-                    hovertext=route_df["ward"], name="Flagged pump (visit order)",
+                    hovertext=route_df["lga"], name="Flagged pump (visit order)",
                 )
                 fig_route.update_layout(
                     mapbox_style="open-street-map", margin=dict(l=0, r=0, t=10, b=0),

@@ -53,6 +53,8 @@ Needs training_set_values.csv and training_set_labels.csv in the same folder.
 import streamlit as st
 import pandas as pd
 import numpy as np
+import io
+import zipfile
 import requests
 from datetime import datetime, timezone
 import plotly.express as px
@@ -2221,3 +2223,166 @@ Scenario.
         file_name="pump_dss_filtered_export.csv",
         mime="text/csv",
     )
+
+    # ============================================================
+    # CHAPTER 4 DATA EXPORT
+    # ============================================================
+    # Produces the exact numbers behind every results table in Chapter 4,
+    # computed by this exact code path (not hand-typed off a screenshot),
+    # bundled as one CSV zip: model comparison + bootstrap CI, confusion
+    # matrix for the production model, AHP sensitivity, a multi-scenario
+    # cost table, and travel/logistics for the 3 most-flagged districts.
+    st.divider()
+    st.subheader("Export data for Chapter 4 (Results & Discussion)")
+    st.caption(
+        "One click produces a zip of CSVs -- computed live, by this app, from this run -- so every "
+        "number quoted in the written chapter can be traced back to this exact pipeline rather than "
+        "retyped off a screenshot."
+    )
+
+    if st.button("Build Chapter 4 data export"):
+        with st.spinner("Computing model comparison, AHP sensitivity, cost scenarios, and travel logistics..."):
+
+            # ---- 1. Model comparison, with bootstrap CI on accuracy ----
+            X_full = results_df[FEATURES].copy()
+            for col in CATEGORICAL:
+                X_full[col] = LabelEncoder().fit_transform(X_full[col])
+            y_full_enc = LabelEncoder().fit_transform(results_df[TARGET])
+            _, X_test_re, _, y_test_re = train_test_split(
+                X_full, y_full_enc, test_size=0.2, random_state=42, stratify=y_full_enc
+            )
+            rng = np.random.default_rng(42)
+            model_rows = []
+            for name, res in model_results.items():
+                preds = res["model"].predict(X_test_re)
+                boot_accs = []
+                n = len(y_test_re)
+                for _ in range(1000):
+                    idx = rng.integers(0, n, n)
+                    boot_accs.append(accuracy_score(
+                        np.asarray(y_test_re)[idx], np.asarray(preds)[idx]
+                    ))
+                lo, hi = np.percentile(boot_accs, [2.5, 97.5])
+                rpt = res["report"]
+                nr = rpt.get("functional needs repair", {})
+                model_rows.append({
+                    "Model": name,
+                    "Accuracy": round(res["accuracy"], 4),
+                    "Accuracy 95% CI low": round(lo, 4),
+                    "Accuracy 95% CI high": round(hi, 4),
+                    "Needs-repair Precision": round(nr.get("precision", np.nan), 4),
+                    "Needs-repair Recall": round(nr.get("recall", np.nan), 4),
+                    "Needs-repair F1": round(nr.get("f1-score", np.nan), 4),
+                    "Macro F1": round(rpt["macro avg"]["f1-score"], 4),
+                })
+            model_comparison_df = pd.DataFrame(model_rows)
+
+            # ---- 2. Confusion matrix for the production model (OOF) ----
+            confusion_matrix_df = pd.crosstab(
+                results_df["actual_status"], results_df["predicted_status"],
+                rownames=["Actual"], colnames=["Predicted (OOF, XGBoost balanced)"],
+            )
+
+            # ---- 3. AHP sensitivity (top-N overlap + rank correlation) ----
+            ahp_flagged = results_df[results_df["predicted_status"] == "functional needs repair"].copy()
+            ahp_scenarios = {
+                "Current (Population-dominant)": {"population": 0.75, "age": 0.25},
+                "Equal weights (no criterion favored)": {"population": 0.5, "age": 0.5},
+                "Age-first (Age-dominant)": {"population": 0.25, "age": 0.75},
+            }
+            for name, w in ahp_scenarios.items():
+                ahp_flagged[f"score__{name}"] = _ahp_score_vector(ahp_flagged, w)
+            baseline_name = "Current (Population-dominant)"
+            N = min(500, len(ahp_flagged))
+            baseline_top = set(ahp_flagged.nlargest(N, f"score__{baseline_name}")["id"])
+            ahp_rows = []
+            for name in ahp_scenarios:
+                this_top = set(ahp_flagged.nlargest(N, f"score__{name}")["id"])
+                overlap = len(this_top & baseline_top)
+                rho = ahp_flagged[f"score__{baseline_name}"].corr(
+                    ahp_flagged[f"score__{name}"], method="spearman"
+                )
+                ahp_rows.append({
+                    "Scenario": name,
+                    "Population weight": ahp_scenarios[name]["population"],
+                    "Age weight": ahp_scenarios[name]["age"],
+                    f"Top-{N} overlap with baseline": f"{overlap}/{N}",
+                    f"Top-{N} overlap %": round(overlap / N, 4),
+                    "Spearman rho vs. baseline": round(rho, 4),
+                })
+            ahp_sensitivity_df = pd.DataFrame(ahp_rows)
+
+            # ---- 4. Multi-scenario cost table (national level) ----
+            cost_rows = []
+            flagged_national = results_df[results_df["predicted_status"] == "functional needs repair"].sort_values(
+                "ahp_priority_score", ascending=False
+            )
+            for crews_s in [1, 3, 5, 10]:
+                for horizon_s in [6, 12, 24]:
+                    capacity_s = crews_s * 8 * horizon_s  # 8 repairs/crew/month default
+                    reached_s = flagged_national.head(int(capacity_s))
+                    unreached_s = flagged_national.iloc[int(capacity_s):]
+                    triage_total_s = (
+                        len(reached_s) * DEFAULT_COST_REPAIR + len(unreached_s) * DEFAULT_COST_REPLACE
+                    )
+                    blanket_total_s = len(results_df) * DEFAULT_COST_REPLACE
+                    cost_rows.append({
+                        "Crews": crews_s,
+                        "Horizon (months)": horizon_s,
+                        "Capacity (repairs)": capacity_s,
+                        "Flagged pumps": len(flagged_national),
+                        "Reached in time": len(reached_s),
+                        "Not reached": len(unreached_s),
+                        "Predictive Triage total (USD)": triage_total_s,
+                        "Blanket Replacement total (USD)": blanket_total_s,
+                        "Triage cheaper?": triage_total_s < blanket_total_s,
+                    })
+            cost_scenarios_df = pd.DataFrame(cost_rows)
+
+            # ---- 5. Travel & logistics for the 3 most-flagged districts ----
+            district_flag_counts = (
+                results_df[results_df["predicted_status"] == "functional needs repair"]
+                .groupby("lga").size().sort_values(ascending=False)
+            )
+            travel_rows = []
+            for district in district_flag_counts.head(3).index:
+                d_flagged = results_df[
+                    (results_df["lga"] == district)
+                    & (results_df["predicted_status"] == "functional needs repair")
+                    & (results_df["longitude"] >= MIN_VALID_LONGITUDE)
+                ]
+                if len(d_flagged) < 2:
+                    continue
+                route_df, legs = nearest_neighbor_route(
+                    d_flagged[["id", "latitude", "longitude", "lga"]]
+                )
+                total_km = sum(legs)
+                travel_rows.append({
+                    "District (LGA)": district,
+                    "Flagged pumps (geocoded)": len(route_df),
+                    "Total route distance (km)": round(total_km, 1),
+                    "Avg distance between stops (km)": round(total_km / max(len(route_df) - 1, 1), 2),
+                    "Estimated travel time (hrs)": round(total_km / DEFAULT_TRAVEL_SPEED_KMH, 1),
+                    "Estimated travel cost (USD)": round(total_km * DEFAULT_COST_PER_KM, 2),
+                })
+            travel_logistics_df = pd.DataFrame(travel_rows)
+
+            # ---- bundle everything into one zip ----
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("01_model_comparison.csv", model_comparison_df.to_csv(index=False))
+                zf.writestr("02_confusion_matrix.csv", confusion_matrix_df.to_csv())
+                zf.writestr("03_ahp_sensitivity.csv", ahp_sensitivity_df.to_csv(index=False))
+                zf.writestr("04_cost_scenarios.csv", cost_scenarios_df.to_csv(index=False))
+                zf.writestr("05_travel_logistics_top3_districts.csv", travel_logistics_df.to_csv(index=False))
+            buf.seek(0)
+
+            st.success("Export ready -- numbers computed live from this run.")
+            st.dataframe(model_comparison_df, use_container_width=True, hide_index=True)
+            st.dataframe(ahp_sensitivity_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Download Chapter 4 data export (ZIP of 5 CSVs)",
+                data=buf,
+                file_name="chapter4_data_export.zip",
+                mime="application/zip",
+            )

@@ -178,6 +178,68 @@ AHP_WEIGHTS, AHP_CONSISTENCY_RATIO = derive_ahp_weights(AHP_PAIRWISE_MATRIX)
 DEFAULT_COST_REPAIR = 50
 DEFAULT_COST_REPLACE = 1500
 
+# ------------------------------------------------------------
+# TRAVEL & LOGISTICS (Cost & Capacity Scenario -- regional section)
+# ------------------------------------------------------------
+# The dataset has no real road-network data for rural Tanzania, so travel
+# distance is approximated with the haversine (straight-line / "as the crow
+# flies") distance between pump coordinates -- a standard proxy in
+# field-service and logistics literature when road-network data isn't
+# available. This is explicitly surfaced to the user as an approximation,
+# not presented as a routed driving distance.
+EARTH_RADIUS_KM = 6371.0
+# ~3% of records in this dataset carry placeholder (0, 0) coordinates
+# (an artifact of the source data, not a real location). Longitude is the
+# more reliable placeholder signal here: every real pump in Tanzania has
+# longitude > 1, so anything at or near 0 is a placeholder, not a pump that
+# genuinely sits on the equator/prime meridian.
+MIN_VALID_LONGITUDE = 1.0
+DEFAULT_TRAVEL_SPEED_KMH = 25  # unpaved/rural road average, editable in the UI
+DEFAULT_COST_PER_KM = 0.40     # vehicle + fuel, editable in the UI
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance in km between two (lat, lon) points in degrees."""
+    lat1, lon1, lat2, lon2 = map(np.radians, [lat1, lon1, lat2, lon2])
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(a))
+
+
+def nearest_neighbor_route(points_df):
+    """Greedy nearest-neighbor TSP heuristic for a single crew visiting every
+    pump in points_df exactly once. Not an optimal route -- a fast, standard,
+    explainable approximation appropriate for a planning-scenario dashboard,
+    not a production dispatch system. Starts from the northernmost pump
+    (an arbitrary but reproducible choice standing in for "the crew's base").
+    Returns (ordered_ids, ordered_lats, ordered_lons, leg_distances_km).
+    """
+    pts = points_df.copy().reset_index(drop=True)
+    remaining = pts.copy()
+    start_idx = remaining["latitude"].idxmax()
+    order = [start_idx]
+    current = remaining.loc[start_idx]
+    remaining = remaining.drop(index=start_idx)
+
+    while len(remaining):
+        dists = haversine_km(current["latitude"], current["longitude"],
+                              remaining["latitude"].values, remaining["longitude"].values)
+        nearest_pos = np.argmin(dists)
+        nearest_idx = remaining.index[nearest_pos]
+        order.append(nearest_idx)
+        current = remaining.loc[nearest_idx]
+        remaining = remaining.drop(index=nearest_idx)
+
+    ordered = pts.loc[order].reset_index(drop=True)
+    leg_distances = [0.0]
+    for i in range(1, len(ordered)):
+        leg_distances.append(haversine_km(
+            ordered.loc[i - 1, "latitude"], ordered.loc[i - 1, "longitude"],
+            ordered.loc[i, "latitude"], ordered.loc[i, "longitude"],
+        ))
+    return ordered, leg_distances
+
+
 WPDX_BASE_URL = "https://data.waterpointdata.org/resource/jfkt-jmqa.json"
 
 st.set_page_config(page_title="Pump Maintenance DSS", layout="wide", page_icon="💧")
@@ -1495,6 +1557,148 @@ elif selected_page == "Cost & Capacity Scenario":
                     "Reference only, at the raw pump-count level (not cost) -- useful for deciding "
                     "which districts to add or drop from the selection above."
                 )
+
+            # --------------------------------------------------------
+            # TRAVEL & LOGISTICS (route for the SAME selection above)
+            # --------------------------------------------------------
+            # The cost comparison above treats every flagged pump as equally
+            # cheap to reach -- it only counts parts/labor, never the crew's
+            # drive time between pumps. That's unrealistic once pumps are
+            # spread across a district rather than clustered in one town.
+            # This section adds that missing piece: a single-crew route
+            # across the flagged pumps in the current selection, with
+            # distance estimated from pump coordinates (no real road-network
+            # data exists for rural Tanzania, so straight-line distance is
+            # used as an explicit, disclosed proxy -- not a routed driving
+            # distance), plus the resulting travel time and travel cost.
+            st.divider()
+            st.subheader("Travel & logistics for this route")
+            st.caption(
+                "Same selection as above -- the flagged, not-yet-reached-by-capacity pumps in "
+                f"**{scope_label}** -- but now routed. A single crew, visiting every flagged pump "
+                "once via a nearest-neighbor route (the standard fast heuristic for this kind of "
+                "routing problem), starting from the northernmost flagged pump in the selection."
+            )
+
+            geo_coords_valid = g_flagged[g_flagged["longitude"] >= MIN_VALID_LONGITUDE]
+            n_missing_coords = len(g_flagged) - len(geo_coords_valid)
+            if n_missing_coords:
+                st.caption(
+                    f"ℹ️ {n_missing_coords:,} flagged pump(s) in this selection carry placeholder "
+                    "(0, 0) coordinates in the source data and are excluded from the route below."
+                )
+
+            if len(geo_coords_valid) < 2:
+                st.info(
+                    "ℹ️ Fewer than 2 geocoded flagged pumps in this selection -- not enough to "
+                    "build a route. Pick a region/district with more flagged pumps, or widen the "
+                    "selection above."
+                )
+            else:
+                tcol1, tcol2 = st.columns(2)
+                travel_speed_kmh = tcol1.slider(
+                    "Average crew travel speed (km/h)", 5, 60, DEFAULT_TRAVEL_SPEED_KMH,
+                    help="Rural/unpaved roads are slower than the national average driving speed -- "
+                         "adjust this to match local road conditions for the selection above.",
+                )
+                cost_per_km = tcol2.number_input(
+                    "Vehicle + fuel cost per km (USD)", value=DEFAULT_COST_PER_KM, min_value=0.0,
+                    step=0.05, format="%.2f",
+                    help="Illustrative default -- replace with the agency's real per-km vehicle "
+                         "operating cost before using this for budgeting.",
+                )
+
+                route_df, leg_distances = nearest_neighbor_route(
+                    geo_coords_valid[["id", "latitude", "longitude", "ward"]]
+                )
+                total_distance_km = sum(leg_distances)
+                travel_time_hours = total_distance_km / travel_speed_kmh
+                travel_cost = total_distance_km * cost_per_km
+
+                rcol1, rcol2, rcol3 = st.columns(3)
+                rcol1.metric("Total route distance", f"{total_distance_km:,.0f} km")
+                rcol2.metric("Estimated travel time", f"{travel_time_hours:,.1f} hrs")
+                rcol3.metric("Estimated travel cost", f"${travel_cost:,.0f}")
+                st.caption(
+                    f"Across {len(route_df):,} stops, averaging "
+                    f"{total_distance_km / max(len(route_df) - 1, 1):,.1f} km between consecutive "
+                    "pumps on this route."
+                )
+
+                route_df = route_df.reset_index(drop=True)
+                route_df["stop_order"] = route_df.index + 1
+                fig_route = px.line_mapbox(
+                    route_df, lat="latitude", lon="longitude",
+                    hover_name="ward", zoom=8, height=430,
+                )
+                fig_route.update_traces(line=dict(color="#8A969F", width=2))
+                fig_route.add_scattermapbox(
+                    lat=route_df["latitude"], lon=route_df["longitude"],
+                    mode="markers+text", text=route_df["stop_order"].astype(str),
+                    textposition="top right",
+                    marker=dict(size=11, color="#247BA0"),
+                    hovertext=route_df["ward"], name="Flagged pump (visit order)",
+                )
+                fig_route.update_layout(
+                    mapbox_style="open-street-map", margin=dict(l=0, r=0, t=10, b=0),
+                    showlegend=False,
+                )
+                st.plotly_chart(fig_route, use_container_width=True)
+                chart_note(
+                    "Numbered markers are visit order on the route, not pump IDs. Line is the "
+                    "straight-line path between consecutive stops -- the actual road path will "
+                    "differ, so treat the distance/time/cost above as a planning estimate, not a "
+                    "turn-by-turn route."
+                )
+                widget_purpose(
+                    purpose="make the 'how spread out are these pumps, really?' question visible "
+                            "and costed, instead of implicitly assumed away by the per-pump repair "
+                            "cost above.",
+                    shows="a single-crew visiting order across the flagged pumps in this selection, "
+                          "with the resulting distance, time, and cost.",
+                    read_as="a tight cluster of markers means low travel overhead; markers spread "
+                            "across the map mean the route above is doing real work the flat "
+                            "per-repair cost doesn't capture.",
+                    not_text="a real driving route -- no road-network data was used, so this is a "
+                             "straight-line proxy, disclosed as such rather than presented as GPS "
+                             "turn-by-turn directions.",
+                )
+
+                logistics_adjusted_total = g_triage_total + travel_cost
+                fig_logistics = go.Figure(data=[
+                    go.Bar(name="Repair + replacement risk", x=["Predictive Triage"],
+                           y=[g_triage_total], marker_color="#247BA0"),
+                    go.Bar(name="Travel logistics", x=["Predictive Triage"],
+                           y=[travel_cost], marker_color="#B8862E"),
+                    go.Bar(name="Blanket Replacement", x=["Blanket Replacement"],
+                           y=[g_blanket_total], marker_color="#8A969F"),
+                ])
+                fig_logistics.update_layout(
+                    template=PLOTLY_TEMPLATE, height=320, barmode="stack",
+                    margin=dict(l=10, r=10, t=10, b=10), yaxis_title="Estimated Cost (USD)", **PLOTLY_BG
+                )
+                st.plotly_chart(fig_logistics, use_container_width=True)
+                chart_note(
+                    "Predictive Triage's bar is now stacked: repair + replacement-risk cost (as "
+                    "computed above) plus this route's travel cost, so the comparison against "
+                    "Blanket Replacement includes the logistics this section adds. Blanket "
+                    "Replacement's own travel cost isn't modeled here -- it follows a different, "
+                    "fixed-rotation operating pattern, out of scope for this route-based estimate."
+                )
+
+                if logistics_adjusted_total < g_blanket_total:
+                    st.success(
+                        f"For **{scope_label}**, predictive triage is still cheaper by "
+                        f"${g_blanket_total - logistics_adjusted_total:,.0f} even after adding "
+                        f"${travel_cost:,.0f} in travel logistics for this route."
+                    )
+                else:
+                    st.warning(
+                        f"For **{scope_label}**, adding ${travel_cost:,.0f} in travel logistics "
+                        f"flips the verdict: blanket replacement (${g_blanket_total:,.0f}) now comes "
+                        f"out cheaper than predictive triage with travel included "
+                        f"(${logistics_adjusted_total:,.0f})."
+                    )
 
 # ============================================================
 # PAGE: DATA & METHODOLOGY

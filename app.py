@@ -109,6 +109,14 @@ def risk_level(confidence):
     return "Low"
 
 RISK_COLORS = {"Critical": "red", "High": "orange", "Monitor": "#E8C547", "Low": "green"}
+
+# Qualitative, colorblind-friendlier palette for distinguishing an arbitrary
+# number of districts/segments on the Travel & Logistics map (one color per
+# district, cycled if a selection has more districts than colors here).
+SEGMENT_COLOR_PALETTE = [
+    "#247BA0", "#B8862E", "#2A8C82", "#C0392B", "#6C5B7B",
+    "#2ECC71", "#8E44AD", "#D35400", "#16A085", "#34495E",
+]
 RISK_EMOJI = {"Critical": "🔴", "High": "🟠", "Monitor": "🟡", "Low": "🟢"}
 
 FEATURES = [
@@ -177,8 +185,62 @@ AHP_WEIGHTS, AHP_CONSISTENCY_RATIO = derive_ahp_weights(AHP_PAIRWISE_MATRIX)
 # Default illustrative cost assumptions -- used ONLY on the Cost & Capacity
 # Scenario page, where the assumptions are visible and adjustable. Not
 # surfaced as a headline number anywhere else (see redesign notes).
+#
+# Replacement cost is NOT flat across pump types. Earlier versions of this
+# dashboard used a single $1,500 replacement figure for every pump
+# regardless of what it actually was. That number doesn't match any
+# published Tanzania cost benchmark: a full borehole-with-handpump
+# installation in Tanzania is documented at ~$6,000 (Baumann et al.
+# 2004/2005, the cost basis used in Tanzania's own National Rural Water
+# Supply and Sanitation Programme budget; corroborated by IWMI's 2018
+# Groundwater Africa country report, which also gives ~$12,000 for a
+# mechanised/motorized system). Repair cost is left at $50, which is
+# consistent with a standard handpump spare-parts kit (~$8.70, UNICEF
+# Supply Catalogue) plus mechanic labor/callout.
+#
+# This dataset's own `extraction_type` column (already a model feature,
+# already present on every row) is enough to tell a handpump from a
+# motorized/mechanized extraction method without needing any new data --
+# see EXTRACTION_TYPE_TIER below.
 DEFAULT_COST_REPAIR = 50
-DEFAULT_COST_REPLACE = 1500
+DEFAULT_COST_REPLACE = 1500  # fallback for "other/unclassified" extraction types only
+DEFAULT_COST_REPLACE_HANDPUMP = 6000
+DEFAULT_COST_REPLACE_MOTORIZED = 12000
+
+# Tier lookup built from this dataset's own extraction_type values (see
+# EXTRACTION_TYPE_TIER construction below) -- "handpump" and "motorpump"
+# mirror the dataset's own extraction_type_class groupings, which is the
+# source-provided distinction this mapping is built on. Gravity-fed and
+# wind-powered schemes are deliberately left in "other": no Tanzania-specific
+# replacement-cost benchmark was found for those during this round of
+# research, so they fall back to the flat, clearly-labeled placeholder
+# rather than being assigned an unsupported number.
+_HANDPUMP_EXTRACTION_TYPES = {
+    "afridev", "india mark ii", "india mark iii", "nira/tanira", "swn 80",
+    "walimi", "other - rope pump", "other - play pump", "other - swn 81",
+    "other - mkulima/shinyanga",
+}
+_MOTORIZED_EXTRACTION_TYPES = {"submersible", "mono", "ksb", "cemo", "climax"}
+
+
+def extraction_tier(extraction_type):
+    """Bucket a raw extraction_type value into the cost tier it belongs to."""
+    et = str(extraction_type).strip().lower()
+    if et in _HANDPUMP_EXTRACTION_TYPES:
+        return "handpump"
+    if et in _MOTORIZED_EXTRACTION_TYPES:
+        return "motorized"
+    return "other"
+
+
+def replacement_cost_series(extraction_type_col, cost_handpump, cost_motorized, cost_other):
+    """Vectorized per-row replacement cost based on extraction_type tier."""
+    tiers = extraction_type_col.map(extraction_tier)
+    return tiers.map({
+        "handpump": cost_handpump,
+        "motorized": cost_motorized,
+        "other": cost_other,
+    })
 
 # ------------------------------------------------------------
 # TRAVEL & LOGISTICS (Cost & Capacity Scenario -- regional section)
@@ -198,6 +260,15 @@ EARTH_RADIUS_KM = 6371.0
 MIN_VALID_LONGITUDE = 1.0
 DEFAULT_TRAVEL_SPEED_KMH = 25  # unpaved/rural road average, editable in the UI
 DEFAULT_COST_PER_KM = 0.40     # vehicle + fuel, editable in the UI
+
+# Straight-line (haversine) distance understates real road distance -- a
+# road is never perfectly straight between two points. Published rural
+# African road-circuity estimates (actual road distance / straight-line
+# distance) typically fall in the 1.2-1.5x range. This is still a proxy,
+# not a routed network -- no real road-network dataset for rural Tanzania
+# was used here -- but a disclosed, literature-grounded multiplier is a
+# better-calibrated proxy than uncorrected haversine distance on its own.
+DEFAULT_ROAD_CIRCUITY_FACTOR = 1.35
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -1313,19 +1384,49 @@ elif selected_page == "Cost & Capacity Scenario":
     )
     st.subheader("Maintenance strategy cost comparison")
     st.caption(
-        "Planning assumptions only: the default repair and replacement costs are illustrative, "
-        "not verified agency costs. Replace them with locally validated numbers before using this "
-        "for real budgeting."
+        "Planning assumptions only: the default repair cost is illustrative, not a verified agency "
+        "cost. Replacement costs below are grounded in published Tanzania benchmarks (Baumann et "
+        "al. 2004/2005; IWMI 2018 Groundwater Africa, Tanzania) rather than a single made-up "
+        "number, but are still national literature figures, not locally verified agency costs -- "
+        "replace them with locally validated numbers before using this for real budgeting."
     )
 
     c1, c2, c3 = st.columns(3)
     cost_repair = c1.number_input("Cost per repair (USD)", value=DEFAULT_COST_REPAIR, min_value=1)
-    cost_replace = c2.number_input("Cost per full replacement (USD)", value=DEFAULT_COST_REPLACE, min_value=1)
     crews = c3.number_input("Number of repair crews available", value=5, min_value=1)
+
+    with c2:
+        st.markdown("**Cost per full replacement (USD), by pump type**")
+        rc1, rc2, rc3 = st.columns(3)
+        cost_replace_handpump = rc1.number_input(
+            "Handpump", value=DEFAULT_COST_REPLACE_HANDPUMP, min_value=1,
+            help="Full borehole + handpump installation. ~$6,000 per Baumann et al. "
+                 "(2004/2005) / IWMI (2018) Tanzania figures.",
+        )
+        cost_replace_motorized = rc2.number_input(
+            "Motorized", value=DEFAULT_COST_REPLACE_MOTORIZED, min_value=1,
+            help="Mechanised/motorized extraction (submersible, mono, etc.). ~$12,000 per "
+                 "IWMI (2018) Tanzania figure.",
+        )
+        cost_replace_other = rc3.number_input(
+            "Other", value=DEFAULT_COST_REPLACE, min_value=1,
+            help="Gravity, wind-powered, and unclassified extraction types -- no "
+                 "Tanzania-specific benchmark was found for these, so this stays a "
+                 "disclosed placeholder, not a cited figure.",
+        )
 
     c4, c5 = st.columns(2)
     repairs_per_crew_month = c4.number_input("Repairs per crew per month", value=8, min_value=1)
     horizon_months = c5.slider("Planning horizon (months)", 1, 24, 12)
+
+    # Replacement cost is now looked up per-pump by extraction_type tier
+    # (handpump / motorized / other), not a single flat figure applied to
+    # every pump regardless of what it actually is -- see
+    # replacement_cost_series() / EXTRACTION_TYPE_TIER above.
+    filtered = filtered.copy()
+    filtered["replace_cost"] = replacement_cost_series(
+        filtered["extraction_type"], cost_replace_handpump, cost_replace_motorized, cost_replace_other
+    )
 
     flagged = filtered[filtered["predicted_status"] == "functional needs repair"]
     flagged_sorted = flagged.sort_values("ahp_priority_score", ascending=False)
@@ -1335,9 +1436,9 @@ elif selected_page == "Cost & Capacity Scenario":
     unreached = flagged_sorted.iloc[int(capacity):]
 
     triage_cost = len(reached) * cost_repair
-    triage_risk_cost = len(unreached) * cost_replace
+    triage_risk_cost = unreached["replace_cost"].sum()
     triage_total = triage_cost + triage_risk_cost
-    blanket_total = len(filtered) * cost_replace
+    blanket_total = filtered["replace_cost"].sum()
 
     colA, colB = st.columns(2)
     with colA:
@@ -1457,30 +1558,63 @@ elif selected_page == "Cost & Capacity Scenario":
 
         geo_crews_col1, geo_crews_col2 = st.columns(2)
         geo_crews = geo_crews_col1.number_input(
-            "Repair crews for this selection", value=1, min_value=1,
-            help="Deliberately separate from the national 'Number of repair crews available' "
-                 "input above -- that input sizes ONE national pool; this sizes only the crew(s) "
-                 "assumed to cover the region/district selection below.",
+            "Repair crews PER district in this selection", value=1, min_value=1,
+            help="This is crews per district, not one pool shared across every district you "
+                 "check. Tanzania's rural water sector is run by RUWASA with one district "
+                 "manager/team per district (LGA), not one team covering a whole region -- "
+                 "pooling capacity across districts the way an earlier version of this page did "
+                 "would let a crowded district silently 'borrow' capacity from a quiet "
+                 "neighboring district, which isn't how dispatch actually works.",
         )
         geo_repairs_per_crew = geo_crews_col2.number_input(
             "Repairs per crew per month (this selection)",
             value=repairs_per_crew_month, min_value=1,
         )
-        geo_capacity = geo_crews * geo_repairs_per_crew * horizon_months
+        geo_capacity_per_district = geo_crews * geo_repairs_per_crew * horizon_months
 
         if not selected_districts:
             st.info("ℹ️ Select at least one district above to see the comparison.")
         else:
             geo_group = region_df[region_df["lga"].isin(selected_districts)]
-            g_flagged = geo_group[geo_group["predicted_status"] == "functional needs repair"].sort_values(
-                "ahp_priority_score", ascending=False
-            )
-            g_reached = g_flagged.head(int(geo_capacity))
-            g_unreached = g_flagged.iloc[int(geo_capacity):]
+
+            # Capacity is allocated PER DISTRICT, not pooled across the whole
+            # selection: each district's own flagged pumps are ranked and
+            # triaged against that district's own capacity, then the results
+            # are summed. This matters because the earlier pooled version
+            # could silently let one crowded district's pumps consume all the
+            # modeled capacity while a quieter neighboring district's own
+            # crew sat unused on paper -- the opposite of how dispatch works
+            # when each district runs its own team.
+            district_rows = []
+            g_reached_frames, g_unreached_frames = [], []
+            for d_name in selected_districts:
+                d_group = geo_group[geo_group["lga"] == d_name]
+                d_flagged = d_group[d_group["predicted_status"] == "functional needs repair"].sort_values(
+                    "ahp_priority_score", ascending=False
+                )
+                d_reached = d_flagged.head(int(geo_capacity_per_district))
+                d_unreached = d_flagged.iloc[int(geo_capacity_per_district):]
+                g_reached_frames.append(d_reached)
+                g_unreached_frames.append(d_unreached)
+                district_rows.append({
+                    "District (LGA)": d_name,
+                    "Total pumps": len(d_group),
+                    "Flagged (needs repair)": len(d_flagged),
+                    "Capacity (this district's crew)": int(geo_capacity_per_district),
+                    "Reached in time": len(d_reached),
+                    "Not reached": len(d_unreached),
+                    "Triage cost (USD)": len(d_reached) * cost_repair + d_unreached["replace_cost"].sum(),
+                    "Blanket cost (USD)": d_group["replace_cost"].sum(),
+                })
+            g_reached = pd.concat(g_reached_frames) if g_reached_frames else geo_group.iloc[0:0]
+            g_unreached = pd.concat(g_unreached_frames) if g_unreached_frames else geo_group.iloc[0:0]
+            g_flagged = geo_group[geo_group["predicted_status"] == "functional needs repair"]
+            district_breakdown_df = pd.DataFrame(district_rows)
+
             g_triage_cost = len(g_reached) * cost_repair
-            g_triage_risk_cost = len(g_unreached) * cost_replace
+            g_triage_risk_cost = g_unreached["replace_cost"].sum()
             g_triage_total = g_triage_cost + g_triage_risk_cost
-            g_blanket_total = len(geo_group) * cost_replace
+            g_blanket_total = geo_group["replace_cost"].sum()
 
             scope_label = (
                 f"{selected_region} (all {len(district_options)} districts)"
@@ -1521,13 +1655,14 @@ elif selected_page == "Cost & Capacity Scenario":
                 st.success(
                     f"For **{scope_label}**, predictive triage is cheaper by "
                     f"${g_blanket_total - g_triage_total:,.0f} over {horizon_months} months, given "
-                    f"{geo_crews} crew(s) at {geo_repairs_per_crew} repairs/month."
+                    f"{geo_crews} crew(s) **per district** at {geo_repairs_per_crew} repairs/month "
+                    f"each ({len(selected_districts)} district(s) in this selection)."
                 )
             else:
                 st.warning(
                     f"For **{scope_label}**, blanket replacement comes out cheaper under this "
-                    "selection's crew capacity -- too few flagged pumps relative to the total, or "
-                    "too little crew capacity to make dedicated triage worth it here."
+                    "selection's per-district crew capacity -- too few flagged pumps relative to "
+                    "the total, or too little crew capacity to make dedicated triage worth it here."
                 )
             widget_purpose(
                 purpose="test whether the national triage-vs-blanket verdict holds at the level "
@@ -1543,134 +1678,241 @@ elif selected_page == "Cost & Capacity Scenario":
                          "before this is used for actual budgeting.",
             )
 
-            with st.expander("Per-district breakdown within this region (for reference)"):
-                ref_rows = []
-                for d_name, d_group in region_df.groupby("lga"):
-                    d_flagged = d_group[d_group["predicted_status"] == "functional needs repair"]
-                    ref_rows.append({
-                        "District (LGA)": d_name,
-                        "Included in selection": d_name in selected_districts,
-                        "Total pumps": len(d_group),
-                        "Flagged (needs repair)": len(d_flagged),
-                    })
-                ref_df = pd.DataFrame(ref_rows).sort_values("Flagged (needs repair)", ascending=False)
-                st.dataframe(ref_df, use_container_width=True, hide_index=True)
+            with st.expander("Per-district breakdown within this selection"):
+                st.dataframe(
+                    district_breakdown_df.sort_values("Flagged (needs repair)", ascending=False),
+                    use_container_width=True, hide_index=True,
+                )
                 st.caption(
-                    "Reference only, at the raw pump-count level (not cost) -- useful for deciding "
-                    "which districts to add or drop from the selection above."
+                    "Each district's own capacity, reached/not-reached count, and cost -- computed "
+                    "with its own crew, not a pool shared across the other districts in this "
+                    "selection. The totals shown above (and the chart) are the sum of these rows, "
+                    "not a single combined ranking across districts."
                 )
 
+                not_in_selection = [d for d in district_options if d not in selected_districts]
+                if not_in_selection:
+                    excluded_rows = []
+                    for d_name in not_in_selection:
+                        d_group = region_df[region_df["lga"] == d_name]
+                        d_flagged = d_group[d_group["predicted_status"] == "functional needs repair"]
+                        excluded_rows.append({
+                            "District (LGA)": d_name,
+                            "Total pumps": len(d_group),
+                            "Flagged (needs repair)": len(d_flagged),
+                        })
+                    st.caption("Not currently selected, for reference:")
+                    st.dataframe(pd.DataFrame(excluded_rows), use_container_width=True, hide_index=True)
+
             # --------------------------------------------------------
-            # TRAVEL & LOGISTICS (route for the SAME selection above)
+            # TRAVEL & LOGISTICS (one route PER DISTRICT, color-coded)
             # --------------------------------------------------------
             # The cost comparison above treats every flagged pump as equally
             # cheap to reach -- it only counts parts/labor, never the crew's
             # drive time between pumps. That's unrealistic once pumps are
             # spread across a district rather than clustered in one town.
-            # This section adds that missing piece: a single-crew route
-            # across the flagged pumps in the current selection, with
-            # distance estimated from pump coordinates (no real road-network
-            # data exists for rural Tanzania, so straight-line distance is
-            # used as an explicit, disclosed proxy -- not a routed driving
-            # distance), plus the resulting travel time and travel cost.
+            #
+            # This section used to merge every selected district's flagged
+            # pumps into ONE combined route, as if a single crew drove
+            # between districts -- which contradicted the per-district crew
+            # capacity fix above (each district has its OWN crew). Routing
+            # is now done the same way: one route per selected district,
+            # each its own color on the map (so a region with, say, 7
+            # districts selected shows 7 distinctly colored routes/clusters,
+            # matching 7 separate crews), with per-district and combined
+            # metrics shown separately -- not pooled into a single number
+            # that implies one crew is doing all of it.
             st.divider()
-            st.subheader("Travel & logistics for this route")
+            st.subheader("Travel & logistics for this selection")
             st.caption(
-                "Same selection as above -- the flagged, not-yet-reached-by-capacity pumps in "
-                f"**{scope_label}** -- but now routed. A single crew, visiting every flagged pump "
-                "once via a nearest-neighbor route (the standard fast heuristic for this kind of "
-                "routing problem), starting from the northernmost flagged pump in the selection."
+                f"One route per district in **{scope_label}** -- each district's own crew visits "
+                "only its own flagged pumps (nearest-neighbor route, the standard fast heuristic "
+                "for this kind of routing problem), starting from that district's northernmost "
+                "flagged pump. Districts are color-coded below so you can see which cluster "
+                "belongs to which crew."
             )
 
-            geo_coords_valid = g_flagged[g_flagged["longitude"] >= MIN_VALID_LONGITUDE]
-            n_missing_coords = len(g_flagged) - len(geo_coords_valid)
-            if n_missing_coords:
+            tcol1, tcol2, tcol3 = st.columns(3)
+            travel_speed_kmh = tcol1.slider(
+                "Average crew travel speed (km/h)", 5, 60, DEFAULT_TRAVEL_SPEED_KMH,
+                help="Rural/unpaved roads are slower than the national average driving speed -- "
+                     "adjust this to match local road conditions for the selection above.",
+            )
+            cost_per_km = tcol2.number_input(
+                "Vehicle + fuel cost per km (USD)", value=DEFAULT_COST_PER_KM, min_value=0.0,
+                step=0.05, format="%.2f",
+                help="Illustrative default -- replace with the agency's real per-km vehicle "
+                     "operating cost before using this for budgeting.",
+            )
+            circuity_factor = tcol3.number_input(
+                "Road circuity factor", value=DEFAULT_ROAD_CIRCUITY_FACTOR, min_value=1.0,
+                step=0.05, format="%.2f",
+                help="Multiplies straight-line distance up toward a real road distance. "
+                     "Published rural African road-circuity studies typically put this "
+                     "factor at 1.2-1.5x. Still a proxy -- no routed road network was used -- "
+                     "but a disclosed, literature-grounded correction rather than uncorrected "
+                     "straight-line distance.",
+            )
+
+            # One qualitative color per district, cycled if there are more
+            # districts selected than colors in the palette.
+            district_colors = {
+                d_name: SEGMENT_COLOR_PALETTE[i % len(SEGMENT_COLOR_PALETTE)]
+                for i, d_name in enumerate(selected_districts)
+            }
+
+            district_routes = {}   # d_name -> (route_df, straight_line_km, total_km)
+            travel_rows_disp = []
+            n_missing_coords_total = 0
+            for d_name in selected_districts:
+                d_group = geo_group[geo_group["lga"] == d_name]
+                d_flagged_all = d_group[d_group["predicted_status"] == "functional needs repair"]
+                d_coords_valid = d_flagged_all[d_flagged_all["longitude"] >= MIN_VALID_LONGITUDE]
+                n_missing_coords_total += len(d_flagged_all) - len(d_coords_valid)
+                if len(d_coords_valid) < 2:
+                    travel_rows_disp.append({
+                        "District (LGA)": d_name,
+                        "Flagged pumps (geocoded)": len(d_coords_valid),
+                        "Route distance, circuity-adj. (km)": None,
+                        "Est. travel time (hrs)": None,
+                        "Est. travel cost (USD)": None,
+                    })
+                    continue
+                r_df, legs = nearest_neighbor_route(
+                    d_coords_valid[["id", "latitude", "longitude", "lga"]]
+                )
+                r_df = r_df.reset_index(drop=True)
+                r_df["stop_order"] = r_df.index + 1
+                straight_km = sum(legs)
+                total_km = straight_km * circuity_factor
+                district_routes[d_name] = (r_df, straight_km, total_km)
+                travel_rows_disp.append({
+                    "District (LGA)": d_name,
+                    "Flagged pumps (geocoded)": len(r_df),
+                    "Route distance, circuity-adj. (km)": round(total_km, 1),
+                    "Est. travel time (hrs)": round(total_km / travel_speed_kmh, 1),
+                    "Est. travel cost (USD)": round(total_km * cost_per_km, 2),
+                })
+
+            if n_missing_coords_total:
                 st.caption(
-                    f"ℹ️ {n_missing_coords:,} flagged pump(s) in this selection carry placeholder "
-                    "(0, 0) coordinates in the source data and are excluded from the route below."
+                    f"ℹ️ {n_missing_coords_total:,} flagged pump(s) across this selection carry "
+                    "placeholder (0, 0) coordinates in the source data and are excluded from the "
+                    "routes below."
                 )
 
-            if len(geo_coords_valid) < 2:
+            if not district_routes:
                 st.info(
-                    "ℹ️ Fewer than 2 geocoded flagged pumps in this selection -- not enough to "
-                    "build a route. Pick a region/district with more flagged pumps, or widen the "
-                    "selection above."
+                    "ℹ️ No district in this selection has at least 2 geocoded flagged pumps -- not "
+                    "enough to build a route. Pick a region/district with more flagged pumps, or "
+                    "widen the selection above."
                 )
             else:
-                tcol1, tcol2 = st.columns(2)
-                travel_speed_kmh = tcol1.slider(
-                    "Average crew travel speed (km/h)", 5, 60, DEFAULT_TRAVEL_SPEED_KMH,
-                    help="Rural/unpaved roads are slower than the national average driving speed -- "
-                         "adjust this to match local road conditions for the selection above.",
-                )
-                cost_per_km = tcol2.number_input(
-                    "Vehicle + fuel cost per km (USD)", value=DEFAULT_COST_PER_KM, min_value=0.0,
-                    step=0.05, format="%.2f",
-                    help="Illustrative default -- replace with the agency's real per-km vehicle "
-                         "operating cost before using this for budgeting.",
-                )
-
-                route_df, leg_distances = nearest_neighbor_route(
-                    geo_coords_valid[["id", "latitude", "longitude", "lga"]]
-                )
-                total_distance_km = sum(leg_distances)
-                travel_time_hours = total_distance_km / travel_speed_kmh
-                travel_cost = total_distance_km * cost_per_km
+                total_distance_km = sum(t[2] for t in district_routes.values())
+                travel_cost = sum(t[2] * cost_per_km for t in district_routes.values())
+                per_district_hours = [t[2] / travel_speed_kmh for t in district_routes.values()]
+                max_travel_time_hours = max(per_district_hours)
 
                 rcol1, rcol2, rcol3 = st.columns(3)
-                rcol1.metric("Total route distance", f"{total_distance_km:,.0f} km")
-                rcol2.metric("Estimated travel time", f"{travel_time_hours:,.1f} hrs")
-                rcol3.metric("Estimated travel cost", f"${travel_cost:,.0f}")
+                rcol1.metric("Total distance, all crews combined", f"{total_distance_km:,.0f} km")
+                rcol2.metric("Longest single crew's travel time", f"{max_travel_time_hours:,.1f} hrs")
+                rcol3.metric("Total travel cost, all crews combined", f"${travel_cost:,.0f}")
                 st.caption(
-                    f"Across {len(route_df):,} stops, averaging "
-                    f"{total_distance_km / max(len(route_df) - 1, 1):,.1f} km between consecutive "
-                    "pumps on this route."
+                    f"{len(district_routes)} of {len(selected_districts)} selected district(s) "
+                    "routed. Distance and cost are summed across districts (each crew burns its "
+                    "own fuel, so dollars add up) -- travel **time** is NOT summed, since each "
+                    "district's crew operates in parallel on its own route; the figure above is "
+                    "the slowest single crew, i.e. how long the whole operation takes to finish."
                 )
 
-                route_df = route_df.reset_index(drop=True)
-                route_df["stop_order"] = route_df.index + 1
-                fig_route = px.line_mapbox(
-                    route_df, lat="latitude", lon="longitude",
-                    hover_name="lga", zoom=8, height=430,
+                with st.expander("Per-district route breakdown"):
+                    st.dataframe(pd.DataFrame(travel_rows_disp), use_container_width=True, hide_index=True)
+                    st.caption(
+                        "Districts with fewer than 2 geocoded flagged pumps show blank route "
+                        "figures -- not enough stops to route."
+                    )
+
+                map_view = st.segmented_control(
+                    "Map view", options=["Pumps only", "Route"], default="Route",
+                    key="travel_map_view",
+                    help="Same map, same pumps -- switch between just seeing where they are and "
+                         "seeing each district's computed visiting order.",
                 )
-                fig_route.update_traces(line=dict(color="#8A969F", width=2))
-                fig_route.add_scattermapbox(
-                    lat=route_df["latitude"], lon=route_df["longitude"],
-                    mode="markers+text", text=route_df["stop_order"].astype(str),
-                    textposition="top right",
-                    marker=dict(size=11, color="#247BA0"),
-                    hovertext=route_df["lga"], name="Flagged pump (visit order)",
-                )
+                if map_view is None:
+                    map_view = "Route"
+
+                fig_route = go.Figure()
+                all_lats, all_lons = [], []
+                for d_name, (r_df, straight_km, total_km) in district_routes.items():
+                    color = district_colors[d_name]
+                    all_lats.extend(r_df["latitude"].tolist())
+                    all_lons.extend(r_df["longitude"].tolist())
+                    if map_view == "Route":
+                        fig_route.add_scattermapbox(
+                            lat=r_df["latitude"], lon=r_df["longitude"],
+                            mode="lines", line=dict(color=color, width=2),
+                            hoverinfo="skip", showlegend=False,
+                        )
+                        fig_route.add_scattermapbox(
+                            lat=r_df["latitude"], lon=r_df["longitude"],
+                            mode="markers+text", text=r_df["stop_order"].astype(str),
+                            textposition="top right",
+                            marker=dict(size=11, color=color),
+                            hovertext=r_df["lga"], name=d_name,
+                        )
+                    else:
+                        fig_route.add_scattermapbox(
+                            lat=r_df["latitude"], lon=r_df["longitude"],
+                            mode="markers",
+                            marker=dict(size=11, color=color),
+                            hovertext=r_df["lga"], name=d_name,
+                        )
                 fig_route.update_layout(
                     mapbox_style="open-street-map", margin=dict(l=0, r=0, t=10, b=0),
-                    showlegend=False,
+                    height=460,
+                    mapbox=dict(zoom=7, center=dict(
+                        lat=sum(all_lats) / len(all_lats), lon=sum(all_lons) / len(all_lons)
+                    )),
+                    showlegend=True,
+                    legend=dict(title="District (crew)"),
                 )
                 st.plotly_chart(fig_route, use_container_width=True)
-                chart_note(
-                    "Numbered markers are visit order on the route, not pump IDs. Line is the "
-                    "straight-line path between consecutive stops -- the actual road path will "
-                    "differ, so treat the distance/time/cost above as a planning estimate, not a "
-                    "turn-by-turn route."
-                )
+                if map_view == "Route":
+                    chart_note(
+                        "Each color is a different district's crew and route -- numbered markers "
+                        "are that crew's visit order, not pump IDs. Lines are circuity-adjusted "
+                        f"({circuity_factor:.2f}x) straight-line paths, still a proxy, not a routed "
+                        "road path."
+                    )
+                else:
+                    chart_note(
+                        "Same flagged pumps as the route view, colored the same way by district, "
+                        "shown without visiting order -- switch to 'Route' above to see it."
+                    )
                 widget_purpose(
-                    purpose="make the 'how spread out are these pumps, really?' question visible "
-                            "and costed, instead of implicitly assumed away by the per-pump repair "
-                            "cost above.",
-                    shows="a single-crew visiting order across the flagged pumps in this selection, "
-                          "with the resulting distance, time, and cost.",
-                    read_as="a tight cluster of markers means low travel overhead; markers spread "
-                            "across the map mean the route above is doing real work the flat "
-                            "per-repair cost doesn't capture.",
-                    not_text="a real driving route -- no road-network data was used, so this is a "
-                             "straight-line proxy, disclosed as such rather than presented as GPS "
-                             "turn-by-turn directions.",
+                    purpose="make the 'how spread out are these pumps, really, and whose crew "
+                            "covers what' question visible and costed, instead of implicitly "
+                            "assumed away by the per-pump repair cost above or flattened into one "
+                            "combined route that no single crew would actually drive.",
+                    shows="each selected district's own flagged pumps, color-coded by district, "
+                          "toggled between a plain location view and each district's own "
+                          "visiting order with the resulting distance, time, and cost.",
+                    read_as="a tight, single-color cluster means low travel overhead for that "
+                            "district's crew; widely spread markers of one color mean that "
+                            "district's route is doing real work the flat per-repair cost doesn't "
+                            "capture.",
+                    not_text="a real driving route -- no routed road network was used, so this is "
+                             "a circuity-corrected straight-line proxy, disclosed as such rather "
+                             "than presented as GPS turn-by-turn directions. Also not one crew "
+                             "driving between districts -- each color is its own crew, confined "
+                             "to its own district.",
                 )
 
                 logistics_adjusted_total = g_triage_total + travel_cost
                 fig_logistics = go.Figure(data=[
                     go.Bar(name="Repair + replacement risk", x=["Predictive Triage"],
                            y=[g_triage_total], marker_color="#247BA0"),
-                    go.Bar(name="Travel logistics", x=["Predictive Triage"],
+                    go.Bar(name="Travel logistics (all crews)", x=["Predictive Triage"],
                            y=[travel_cost], marker_color="#B8862E"),
                     go.Bar(name="Blanket Replacement", x=["Blanket Replacement"],
                            y=[g_blanket_total], marker_color="#8A969F"),
@@ -1682,23 +1924,25 @@ elif selected_page == "Cost & Capacity Scenario":
                 st.plotly_chart(fig_logistics, use_container_width=True)
                 chart_note(
                     "Predictive Triage's bar is now stacked: repair + replacement-risk cost (as "
-                    "computed above) plus this route's travel cost, so the comparison against "
-                    "Blanket Replacement includes the logistics this section adds. Blanket "
-                    "Replacement's own travel cost isn't modeled here -- it follows a different, "
-                    "fixed-rotation operating pattern, out of scope for this route-based estimate."
+                    "computed above) plus the summed travel cost of every district's own crew in "
+                    "this selection, so the comparison against Blanket Replacement includes the "
+                    "logistics this section adds. Blanket Replacement's own travel cost isn't "
+                    "modeled here -- it follows a different, fixed-rotation operating pattern, out "
+                    "of scope for this route-based estimate."
                 )
 
                 if logistics_adjusted_total < g_blanket_total:
                     st.success(
                         f"For **{scope_label}**, predictive triage is still cheaper by "
                         f"${g_blanket_total - logistics_adjusted_total:,.0f} even after adding "
-                        f"${travel_cost:,.0f} in travel logistics for this route."
+                        f"${travel_cost:,.0f} in combined travel logistics across all routed "
+                        "districts' crews."
                     )
                 else:
                     st.warning(
-                        f"For **{scope_label}**, adding ${travel_cost:,.0f} in travel logistics "
-                        f"flips the verdict: blanket replacement (${g_blanket_total:,.0f}) now comes "
-                        f"out cheaper than predictive triage with travel included "
+                        f"For **{scope_label}**, adding ${travel_cost:,.0f} in combined travel "
+                        f"logistics flips the verdict: blanket replacement (${g_blanket_total:,.0f}) "
+                        f"now comes out cheaper than predictive triage with travel included "
                         f"(${logistics_adjusted_total:,.0f})."
                     )
 
@@ -1940,8 +2184,10 @@ elif selected_page == "Data & Methodology":
         f"{xgb_unw_recall:.0%} of pumps that truly needed repair. Training the same XGBoost "
         f"configuration with balanced sample weights instead raises that to **{xgb_bal_recall:.0%}** "
         f"-- roughly **{extra_caught} more pumps** caught while still cheaply repairable, worth an "
-        f"estimated **${extra_savings:,.0f}** in avoided full-replacement cost (same illustrative "
-        "cost assumptions as the Cost & Capacity Scenario page). "
+        f"estimated **${extra_savings:,.0f}** in avoided full-replacement cost (a single flat "
+        f"${DEFAULT_COST_REPLACE:,}/pump placeholder for this illustration only -- the Cost & "
+        "Capacity Scenario page itself uses pump-type-specific replacement costs, not this flat "
+        "figure). "
         f"**The cost of that gain:** precision on this class drops from {xgb_unw_precision:.0%} to "
         f"{xgb_bal_precision:.0%} -- more of what gets flagged turns out to be a false alarm. That "
         "tradeoff, not just the recall number, is why both versions stay on this leaderboard rather "
@@ -2313,6 +2559,16 @@ Scenario.
             ahp_sensitivity_df = pd.DataFrame(ahp_rows)
 
             # ---- 4. Multi-scenario cost table (national level) ----
+            # Replacement cost here uses the same pump-type-aware lookup as
+            # the live Cost & Capacity Scenario page (handpump vs. motorized
+            # vs. other), at that page's default values, so this export
+            # matches what the dashboard itself shows rather than reverting
+            # to a single flat replacement figure.
+            results_df = results_df.copy()
+            results_df["replace_cost"] = replacement_cost_series(
+                results_df["extraction_type"], DEFAULT_COST_REPLACE_HANDPUMP,
+                DEFAULT_COST_REPLACE_MOTORIZED, DEFAULT_COST_REPLACE,
+            )
             cost_rows = []
             flagged_national = results_df[results_df["predicted_status"] == "functional needs repair"].sort_values(
                 "ahp_priority_score", ascending=False
@@ -2323,9 +2579,9 @@ Scenario.
                     reached_s = flagged_national.head(int(capacity_s))
                     unreached_s = flagged_national.iloc[int(capacity_s):]
                     triage_total_s = (
-                        len(reached_s) * DEFAULT_COST_REPAIR + len(unreached_s) * DEFAULT_COST_REPLACE
+                        len(reached_s) * DEFAULT_COST_REPAIR + unreached_s["replace_cost"].sum()
                     )
-                    blanket_total_s = len(results_df) * DEFAULT_COST_REPLACE
+                    blanket_total_s = results_df["replace_cost"].sum()
                     cost_rows.append({
                         "Crews": crews_s,
                         "Horizon (months)": horizon_s,
@@ -2356,11 +2612,12 @@ Scenario.
                 route_df, legs = nearest_neighbor_route(
                     d_flagged[["id", "latitude", "longitude", "lga"]]
                 )
-                total_km = sum(legs)
+                total_km = sum(legs) * DEFAULT_ROAD_CIRCUITY_FACTOR
                 travel_rows.append({
                     "District (LGA)": district,
                     "Flagged pumps (geocoded)": len(route_df),
-                    "Total route distance (km)": round(total_km, 1),
+                    "Total route distance, circuity-adjusted (km)": round(total_km, 1),
+                    "Circuity factor applied": DEFAULT_ROAD_CIRCUITY_FACTOR,
                     "Avg distance between stops (km)": round(total_km / max(len(route_df) - 1, 1), 2),
                     "Estimated travel time (hrs)": round(total_km / DEFAULT_TRAVEL_SPEED_KMH, 1),
                     "Estimated travel cost (USD)": round(total_km * DEFAULT_COST_PER_KM, 2),

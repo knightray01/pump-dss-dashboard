@@ -1497,6 +1497,109 @@ elif selected_page == "Cost & Capacity Scenario":
         )
 
     # --------------------------------------------------------
+    # SHORT-TERM vs. LONG-TERM MAINTENANCE HORIZON (what-if only)
+    # --------------------------------------------------------
+    # Separate from, and does NOT feed into, the triage recommendation
+    # above. The comparison above is single-period: repair once now vs.
+    # replace once now. It doesn't ask what happens if the SAME pump
+    # breaks down again later -- a cheap repair now can still cost more
+    # than a replacement would have, once you count it happening more
+    # than once over a few years.
+    #
+    # This dataset is a single snapshot (each pump's status at one
+    # inspection), not a repeat-failure history, so there's no observed
+    # recurrence rate to learn from -- the "years between repeat repairs"
+    # below is a disclosed, user-adjustable assumption, not a fitted
+    # number. "Cost of the component" isn't literally modeled either (no
+    # parts catalog in this dataset) -- the existing pump-type replacement
+    # tiers (handpump/motorized/other) stand in as a proxy for "how big a
+    # fix typically is" for that type of pump.
+    st.divider()
+    st.subheader("What-if: short-term repeated repair vs. long-term replacement")
+    st.caption(
+        "Exploratory only -- this does not change the repair/replace recommendation above. It asks "
+        "a different question: for the pumps flagged nationally as needing repair, is repeatedly "
+        "patching them over several years actually cheaper than replacing them once, or does it "
+        "just look cheaper because we're only looking at one repair at a time?"
+    )
+
+    htcol1, htcol2 = st.columns(2)
+    recurrence_years = htcol1.slider(
+        "Assumed years between repeat repairs for the same pump", 1, 5, 2,
+        help="Disclosed assumption, not derived from this data -- this dataset records a single "
+             "inspection snapshot per pump, not a repeat-failure history. Shorten this for pump "
+             "types/conditions you'd expect to need more frequent attention.",
+    )
+    horizon_years = htcol2.slider("Planning horizon (years)", 1, 10, 5)
+
+    n_flagged_national = len(flagged)
+    replace_once_total = flagged["replace_cost"].sum()
+
+    years = list(range(0, horizon_years + 1))
+    repeated_repair_cumulative = []
+    running_total = 0.0
+    for y in years:
+        if y % recurrence_years == 0:
+            running_total += n_flagged_national * cost_repair
+        repeated_repair_cumulative.append(running_total)
+    replace_once_cumulative = [replace_once_total] * len(years)
+
+    breakeven_year = next(
+        (y for y, rc in zip(years, repeated_repair_cumulative) if rc > replace_once_total), None
+    )
+
+    fig_horizon = go.Figure()
+    fig_horizon.add_trace(go.Scatter(
+        x=years, y=repeated_repair_cumulative, mode="lines+markers", name="Repeated repair (short-term)",
+        line=dict(color="#247BA0", shape="hv", width=3),
+    ))
+    fig_horizon.add_trace(go.Scatter(
+        x=years, y=replace_once_cumulative, mode="lines", name="Replace once (long-term)",
+        line=dict(color="#8A969F", width=3, dash="dash"),
+    ))
+    if breakeven_year is not None:
+        fig_horizon.add_vline(
+            x=breakeven_year, line_dash="dot", line_color="#B8862E",
+            annotation_text=f"Break-even: year {breakeven_year}", annotation_position="top",
+        )
+    fig_horizon.update_layout(
+        template=PLOTLY_TEMPLATE, height=360,
+        margin=dict(l=10, r=10, t=30, b=10),
+        xaxis_title="Years from now", yaxis_title="Cumulative cost, all flagged pumps (USD)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        **PLOTLY_BG,
+    )
+    st.plotly_chart(fig_horizon, use_container_width=True)
+
+    if breakeven_year is not None:
+        chart_note(
+            f"Repeating the ${cost_repair:,.0f}/pump repair every {recurrence_years} year(s) across "
+            f"all {n_flagged_national:,} currently-flagged pumps overtakes the ${replace_once_total:,.0f} "
+            f"one-time replacement cost by year {breakeven_year} of this {horizon_years}-year horizon -- "
+            "short-term repair is the cheaper choice only if you don't expect to need this many more "
+            "repair cycles than that."
+        )
+    else:
+        chart_note(
+            f"Even after {horizon_years} years of repeating repairs every {recurrence_years} year(s), "
+            f"repeated repair (${repeated_repair_cumulative[-1]:,.0f}) stays below the one-time "
+            f"replacement cost (${replace_once_total:,.0f}) for this cohort -- short-term repair "
+            "remains the cheaper path across this whole horizon, under these assumptions."
+        )
+    widget_purpose(
+        purpose="separate 'is it cheap right now' from 'is it cheap over time' -- a repair that "
+                "looks cheap in a single-period comparison can still lose to replacement once "
+                "it has to happen more than once.",
+        shows="two cumulative cost lines for the full set of currently-flagged pumps nationally: "
+              "paying for the same repair again every N years, vs. paying once to replace.",
+        read_as="where the repeated-repair line crosses above the replace-once line is the point "
+                "past which continuing to patch costs more, in total, than replacing would have.",
+        not_text="a per-pump or per-component recommendation -- this is a cohort-level, "
+                 "assumption-driven exploration, and intentionally does not change the "
+                 "repair/replace triage decision shown above.",
+    )
+
+    # --------------------------------------------------------
     # REGIONAL / DISTRICT STRATEGY COMPARISON
     # --------------------------------------------------------
     # The comparison above pools the whole filtered dataset into one national
